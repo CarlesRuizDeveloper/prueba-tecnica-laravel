@@ -1,0 +1,41 @@
+<?php
+
+namespace App\Jobs;
+
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Log;
+use App\Services\Csv\ProductCsvImportService;
+
+class ImportProductsFromCsv implements ShouldQueue
+{
+    use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+
+    /**
+     * Create a new job instance.
+     */
+    public function __construct(public string $csvPath)
+    {
+        $this->onQueue('imports');
+    }
+
+    /**
+     * Execute the job.
+     */
+    public function handle(ProductCsvImportService $importService): void
+    {
+        Log::info('Import CSV: job iniciado', [
+            'csvPath' => $this->csvPath,
+            'queue' => $this->queue ?? 'imports',
+        ]);
+
+        $importService->run($this->csvPath);
+
+        Log::info('Import CSV: job finalizado', [
+            'csvPath' => $this->csvPath,
+        ]);
+    }
+}
