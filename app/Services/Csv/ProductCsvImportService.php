@@ -5,11 +5,16 @@ namespace App\Services\Csv;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use SplFileObject;
+use Illuminate\Support\Facades\DB;
 
 class ProductCsvImportService
 {
     private const CABECERA_ESPERADA = 'categoría,nombre,descripción,precio,stock,fecha_ultima_venta';
     private const PROGRESO_CADA_LINEAS = 50000;
+    private const CHUNK_SIZE = 1000;
+    private int $productosInsertadosTmp = 0;
+    private int $traduccionesInsertadasTmp = 0;
+    private array $languageIds = [];
 
     public function run(string $csvPath): void
     {
@@ -34,7 +39,39 @@ class ProductCsvImportService
         $cortePorMaxErrores = false;
         $cortePorTimeout = false;
 
-        Log::info('Import CSV: validación iniciada', [
+        fwrite(STDOUT, "Vaciando tablas temporales...\n");
+
+        fwrite(STDOUT, " - tmp_product_translations\n");
+        DB::table('tmp_product_translations')->delete();
+
+        fwrite(STDOUT, " - tmp_products\n");
+        DB::table('tmp_products')->delete();
+
+        fwrite(STDOUT, " - tmp_categories\n");
+        DB::table('tmp_categories')->delete();
+
+        fwrite(STDOUT, "Tablas temporales vaciadas.\n");
+
+
+        $this->productosInsertadosTmp = 0;
+        $this->traduccionesInsertadasTmp = 0;
+
+        fwrite(STDOUT, "Cargando idiomas (es/en/fr)...\n");
+
+        $this->languageIds = DB::table('languages')
+            ->whereIn('code', ['es', 'en', 'fr'])
+            ->pluck('id', 'code')
+            ->all();
+
+        foreach (['es', 'en', 'fr'] as $code) {
+            if (! isset($this->languageIds[$code])) {
+                throw new RuntimeException("Falta el idioma '{$code}' en la tabla languages.");
+            }
+        }
+
+        fwrite(STDOUT, "Procesando CSV (validación + inserción por chunks)...\n");
+
+        Log::info('Import CSV: proceso iniciado', [
             'csvPath' => $csvPath,
             'rutaResuelta' => $ruta,
             'maxErrores' => $maxErrores,
@@ -59,11 +96,9 @@ class ProductCsvImportService
             $filaCabecera = $this->normalizarFilaCsv($filaCabecera);
 
             if (! $this->esCabeceraExacta($filaCabecera)) {
-                $cabeceraLeida = implode(',', $filaCabecera);
-
                 Log::error('Import CSV: cabecera inválida', [
                     'cabeceraEsperada' => self::CABECERA_ESPERADA,
-                    'cabeceraLeida' => $cabeceraLeida,
+                    'cabeceraLeida' => implode(',', $filaCabecera),
                 ]);
 
                 fwrite(STDERR, "[ERROR] Cabecera inválida\n");
@@ -76,16 +111,18 @@ class ProductCsvImportService
             throw new RuntimeException('CSV vacío: no se encontró cabecera.');
         }
 
-        // Leer y validar filas de datos
+        $categoriasBuffer = [];
+        $productosBuffer = [];
+        $categoriasMap = []; 
+
+        $categoriasVistas = [];
+
+        $proximoHitoInsercion = self::PROGRESO_CADA_LINEAS;
+
         while (! $file->eof()) {
             $elapsed = microtime(true) - $inicio;
             if ($elapsed > $maxSegundos) {
                 $cortePorTimeout = true;
-
-                $this->printErrorConsola(
-                    $numeroLinea,
-                    "Timeout: se superó {$maxSegundos}s. Última línea leída del fichero CSV"
-                );
 
                 $this->registrarError(
                     $erroresDetectados,
@@ -95,8 +132,9 @@ class ProductCsvImportService
                     'timeout',
                     "Se superó el tiempo máximo de {$maxSegundos}s",
                     (string) round($elapsed, 2)
-
                 );
+
+                $this->printErrorConsola($numeroLinea, "Timeout: se superó {$maxSegundos}s");
                 break;
             }
 
@@ -109,18 +147,15 @@ class ProductCsvImportService
 
             $fila = $this->normalizarFilaCsv($fila);
 
-            //Ignorar líneas completamente vacías
             if ($this->filaTotalmenteVacia($fila)) {
                 continue;
             }
 
             $lineasLeidas++;
-            $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
 
-            // Validar número de columnas
             if (count($fila) !== 6) {
-
                 $lineasKo++;
+
                 $this->printErrorConsola($numeroLinea, 'Número de columnas inválido (se esperaban 6)');
 
                 $this->registrarError(
@@ -138,55 +173,121 @@ class ProductCsvImportService
                     break;
                 }
 
+                $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
                 continue;
             }
 
-            // Mapear columnas por posición
-            $categoria = trim((string) ($fila[0] ?? ''));
-            $nombre = trim((string) ($fila[1] ?? ''));
-            $descripcion = trim((string) ($fila[2] ?? ''));
-            $precio = trim((string) ($fila[3] ?? ''));
-            $stock = trim((string) ($fila[4] ?? ''));
-            $fechaUltimaVenta = trim((string) ($fila[5] ?? ''));
+            [$categoriaRaw, $nombreRaw, $descripcionRaw, $precioRaw, $stockRaw, $fechaRaw] = $fila;
 
-            // Fila "solo categoría" (válida)
+            $categoria = trim((string) $categoriaRaw);
+            $nombre = trim((string) $nombreRaw);
+            $descripcion = trim((string) $descripcionRaw);
+            $precio = trim((string) $precioRaw);
+            $stock = trim((string) $stockRaw);
+            $fechaUltimaVenta = trim((string) $fechaRaw);
+
             if ($this->esFilaSoloCategoria($categoria, $nombre, $descripcion, $precio, $stock, $fechaUltimaVenta)) {
                 $lineasOk++;
+
+                $categoryName = $nombre;
+                if ($categoryName !== '' && ! isset($categoriasVistas[$categoryName]) && ! isset($categoriasMap[$categoryName])) {
+                    $categoriasVistas[$categoryName] = true;
+                    $categoriasBuffer[] = [
+                        'name' => $categoryName,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ];
+                }
+
+                if (count($categoriasBuffer) >= self::CHUNK_SIZE) {
+                    $this->flushCategorias($categoriasBuffer, $categoriasMap);
+                }
+
+                $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
                 continue;
             }
 
-            // Fila "producto" 
+            // Fila producto
             if ($this->esFilaProducto($categoria, $nombre)) {
                 $motivo = $this->validarFilaProducto($descripcion, $precio, $stock, $fechaUltimaVenta);
 
-                if ($motivo === null) {
-                    $lineasOk++;
+                if ($motivo !== null) {
+                    $lineasKo++;
+
+                    $this->printErrorConsola($numeroLinea, $motivo);
+
+                    $this->registrarError(
+                        $erroresDetectados,
+                        $erroresGuardados,
+                        $maxErrores,
+                        $numeroLinea,
+                        'producto',
+                        $motivo,
+                        "categoria={$categoria} | nombre={$nombre}"
+                    );
+
+                    if ($erroresDetectados >= $maxErrores) {
+                        $cortePorMaxErrores = true;
+                        break;
+                    }
+
+                    $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
                     continue;
                 }
 
-                $lineasKo++;
-                $this->printErrorConsola($numeroLinea, $motivo);
-
-                $this->registrarError(
-                    $erroresDetectados,
-                    $erroresGuardados,
-                    $maxErrores,
-                    $numeroLinea,
-                    'producto',
-                    $motivo,
-                    "categoria={$categoria} | nombre={$nombre}"
-                );
-
-                if ($erroresDetectados >= $maxErrores) {
-                    $cortePorMaxErrores = true;
-                    break;
+                if ($categoria !== '' && ! isset($categoriasVistas[$categoria]) && ! isset($categoriasMap[$categoria])) {
+                    $categoriasVistas[$categoria] = true;
+                    $categoriasBuffer[] = [
+                        'name' => $categoria,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ];
                 }
 
+                // Si la categoría va a hacer flush, flush antes de productos
+                if (count($categoriasBuffer) >= self::CHUNK_SIZE) {
+                    $this->flushCategorias($categoriasBuffer, $categoriasMap);
+                }
+
+                // Buffer producto
+                $productosBuffer[] = [
+                    'category_name' => $categoria,
+                    'price' => $precio,
+                    'stock' => $stock,
+                    'last_sold_at' => $fechaUltimaVenta,
+                    'name_es' => $nombre,
+                    'description_es' => $descripcion,
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ];
+
+                $lineasOk++;
+
+                // Flush productos por chunk (y con traducciones)
+                if (count($productosBuffer) >= self::CHUNK_SIZE) {
+
+                    if (! empty($categoriasBuffer)) {
+                        $this->flushCategorias($categoriasBuffer, $categoriasMap);
+                    }
+
+                    $this->flushProductosYTraducciones($productosBuffer, $categoriasMap);
+
+                    while ($this->productosInsertadosTmp >= $proximoHitoInsercion) {
+                        fwrite(
+                            STDOUT,
+                            "Inserción TMP | Products={$this->productosInsertadosTmp} Translations={$this->traduccionesInsertadasTmp}\n"
+                        );
+                        $proximoHitoInsercion += self::PROGRESO_CADA_LINEAS;
+                    }
+                }
+
+                $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
                 continue;
             }
 
-            // Cualquier otra combinación rara -> KO
+            // Cualquier otra combinación -> KO
             $lineasKo++;
+
             $this->printErrorConsola($numeroLinea, 'Fila inválida: no es categoría ni producto');
 
             $this->registrarError(
@@ -203,7 +304,23 @@ class ProductCsvImportService
                 $cortePorMaxErrores = true;
                 break;
             }
+
+            $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
         }
+
+        // Flush final (si no ha petado antes)
+        if (! empty($categoriasBuffer)) {
+            $this->flushCategorias($categoriasBuffer, $categoriasMap);
+        }
+        if (! empty($productosBuffer)) {
+            $this->flushProductosYTraducciones($productosBuffer, $categoriasMap);
+        }
+
+        // Mensaje final de inserción 
+        fwrite(
+            STDOUT,
+            "Inserción TMP FINAL | Products={$this->productosInsertadosTmp} Translations={$this->traduccionesInsertadasTmp}\n"
+        );
 
         $resumen = [
             'csvPath' => $csvPath,
@@ -215,10 +332,12 @@ class ProductCsvImportService
             'erroresGuardados' => count($erroresGuardados),
             'cortePorMaxErrores' => $cortePorMaxErrores,
             'cortePorTimeout' => $cortePorTimeout,
+            'tmpProducts' => $this->productosInsertadosTmp,
+            'tmpTranslations' => $this->traduccionesInsertadasTmp,
         ];
 
         if ($erroresDetectados > 0) {
-            Log::error('Import CSV: validación KO', array_merge($resumen, [
+            Log::error('Import CSV: proceso KO', array_merge($resumen, [
                 'erroresEjemplo' => $erroresGuardados,
             ]));
 
@@ -229,21 +348,126 @@ class ProductCsvImportService
                 $motivoFinal = 'CSV inválido: demasiados errores';
             }
 
-            $this->printErrorConsola(
-                $numeroLinea,
-                "Import abortado: {$motivoFinal}. Errores={$erroresDetectados}"
+            fwrite(
+                STDERR,
+                "[ERROR] Import KO: {$motivoFinal} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo} Errores={$erroresDetectados} TMP Products={$this->productosInsertadosTmp} TMP Translations={$this->traduccionesInsertadasTmp}\n"
             );
 
             throw new RuntimeException($motivoFinal);
         }
 
-        Log::info('Import CSV: validación OK', $resumen);
+        fwrite(
+            STDOUT,
+            "Import OK | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo} TMP Products={$this->productosInsertadosTmp} TMP Translations={$this->traduccionesInsertadasTmp}\n"
+        );
+
+        Log::info('Import CSV: proceso OK', $resumen);
     }
 
+    private function flushCategorias(array &$buffer, array &$map): void
+    {
+        if (empty($buffer)) {
+            return;
+        }
+
+        DB::table('tmp_categories')->insertOrIgnore($buffer);
+
+        $names = array_column($buffer, 'name');
+
+        $ids = DB::table('tmp_categories')
+            ->whereIn('name', $names)
+            ->pluck('id', 'name');
+
+        foreach ($ids as $name => $id) {
+            $map[$name] = (int) $id;
+        }
+
+        $buffer = [];
+    }
+
+    private function flushProductosYTraducciones(array &$buffer, array $map): void
+    {
+        if (empty($buffer)) {
+            return;
+        }
+
+        $insertProducts = [];
+        $esTranslations = [];
+
+        foreach ($buffer as $row) {
+            $categoryName = $row['category_name'];
+
+            $insertProducts[] = [
+                'category_id' => $map[$categoryName],
+                'price' => $row['price'],
+                'stock' => $row['stock'],
+                'last_sold_at' => $row['last_sold_at'],
+                'created_at' => $row['created_at'],
+                'updated_at' => $row['updated_at'],
+            ];
+
+            $esTranslations[] = [
+                'name' => $row['name_es'] ?? null,
+                'description' => $row['description_es'] ?? null,
+                'created_at' => $row['created_at'],
+                'updated_at' => $row['updated_at'],
+            ];
+        }
+
+        DB::table('tmp_products')->insert($insertProducts);
+
+        $count = count($insertProducts);
+        $this->productosInsertadosTmp += $count;
+
+        $firstId = (int) DB::getPdo()->lastInsertId();
+
+        $translations = [];
+        $esId = (int) $this->languageIds['es'];
+        $enId = (int) $this->languageIds['en'];
+        $frId = (int) $this->languageIds['fr'];
+
+        for ($i = 0; $i < $count; $i++) {
+            $productId = $firstId + $i;
+
+            // ES con datos del CSV
+            $translations[] = [
+                'product_id' => $productId,
+                'language_id' => $esId,
+                'name' => $esTranslations[$i]['name'],
+                'description' => $esTranslations[$i]['description'],
+                'created_at' => $esTranslations[$i]['created_at'],
+                'updated_at' => $esTranslations[$i]['updated_at'],
+            ];
+
+            // EN vacío
+            $translations[] = [
+                'product_id' => $productId,
+                'language_id' => $enId,
+                'name' => null,
+                'description' => null,
+                'created_at' => $esTranslations[$i]['created_at'],
+                'updated_at' => $esTranslations[$i]['updated_at'],
+            ];
+
+            // FR vacío
+            $translations[] = [
+                'product_id' => $productId,
+                'language_id' => $frId,
+                'name' => null,
+                'description' => null,
+                'created_at' => $esTranslations[$i]['created_at'],
+                'updated_at' => $esTranslations[$i]['updated_at'],
+            ];
+        }
+
+        DB::table('tmp_product_translations')->insert($translations);
+        $this->traduccionesInsertadasTmp += count($translations);
+
+        $buffer = [];
+    }
 
     private function resolvePath(string $csvPath): string
     {
-        //storage/app
         $ruta = storage_path('app/' . ltrim($csvPath, '/'));
 
         if (! file_exists($ruta)) {
@@ -272,9 +496,7 @@ class ProductCsvImportService
             return false;
         }
 
-        $cabeceraLeida = implode(',', $filaCabecera);
-
-        return $cabeceraLeida === self::CABECERA_ESPERADA;
+        return implode(',', $filaCabecera) === self::CABECERA_ESPERADA;
     }
 
     private function filaTotalmenteVacia(array $fila): bool
@@ -315,7 +537,6 @@ class ProductCsvImportService
         string $stock,
         string $fechaUltimaVenta
     ): ?string {
-
         if ($descripcion === '') {
             return 'Descripción vacía';
         }
@@ -341,7 +562,6 @@ class ProductCsvImportService
             return 'Precio inválido: no es numérico';
         }
 
-        // Stock: entero (sin decimales)
         if (! ctype_digit($stock)) {
             return 'Stock inválido: debe ser entero';
         }
@@ -380,13 +600,17 @@ class ProductCsvImportService
         if ($lineasLeidas % self::PROGRESO_CADA_LINEAS !== 0) {
             return;
         }
-        // Progreso por consola
-        fwrite(STDOUT, "Línea {$numeroLinea} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo}\n");
+
+        $suffix = '';
+
+        fwrite(
+            STDOUT,
+            "Línea {$numeroLinea} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo}{$suffix}\n"
+        );
     }
 
     private function printErrorConsola(int $numeroLinea, string $motivo): void
     {
-        // Error por consola
         fwrite(STDERR, "[ERROR] Línea {$numeroLinea}: {$motivo}\n");
     }
 }
