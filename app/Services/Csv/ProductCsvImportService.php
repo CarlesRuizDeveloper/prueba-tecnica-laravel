@@ -9,6 +9,7 @@ use SplFileObject;
 class ProductCsvImportService
 {
     private const CABECERA_ESPERADA = 'categoría,nombre,descripción,precio,stock,fecha_ultima_venta';
+    private const PROGRESO_CADA_LINEAS = 50000;
 
     public function run(string $csvPath): void
     {
@@ -376,6 +377,9 @@ class ProductCsvImportService
 
     private function printProgreso(int $numeroLinea, int $lineasLeidas, int $lineasOk, int $lineasKo): void
     {
+        if ($lineasLeidas % self::PROGRESO_CADA_LINEAS !== 0) {
+            return;
+        }
         // Progreso por consola
         fwrite(STDOUT, "Línea {$numeroLinea} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo}\n");
     }
