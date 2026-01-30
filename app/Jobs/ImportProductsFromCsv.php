@@ -9,6 +9,7 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
 use App\Services\Csv\ProductCsvImportService;
+use Throwable;
 
 class ImportProductsFromCsv implements ShouldQueue
 {
@@ -31,11 +32,19 @@ class ImportProductsFromCsv implements ShouldQueue
             'csvPath' => $this->csvPath,
             'queue' => $this->queue ?? 'imports',
         ]);
+        try {
+            $importService->run($this->csvPath);
 
-        $importService->run($this->csvPath);
+            Log::info('Import CSV: job finalizado', [
+                'csvPath' => $this->csvPath,
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Import CSV: job KO', [
+                'csvPath' => $this->csvPath,
+                'error' => $e->getMessage(),
+            ]);
 
-        Log::info('Import CSV: job finalizado', [
-            'csvPath' => $this->csvPath,
-        ]);
+            throw $e;
+        }
     }
 }
