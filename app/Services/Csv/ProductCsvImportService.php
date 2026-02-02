@@ -12,8 +12,10 @@ class ProductCsvImportService
     private const CABECERA_ESPERADA = 'categoría,nombre,descripción,precio,stock,fecha_ultima_venta';
     private const PROGRESO_CADA_LINEAS = 50000;
     private const CHUNK_SIZE = 1000;
+
     private int $productosInsertadosTmp = 0;
     private int $traduccionesInsertadasTmp = 0;
+
     private array $languageIds = [];
 
     public function run(string $csvPath): void
@@ -52,7 +54,6 @@ class ProductCsvImportService
 
         fwrite(STDOUT, "Tablas temporales vaciadas.\n");
 
-
         $this->productosInsertadosTmp = 0;
         $this->traduccionesInsertadasTmp = 0;
 
@@ -82,9 +83,8 @@ class ProductCsvImportService
         $file->setFlags(SplFileObject::READ_CSV | SplFileObject::SKIP_EMPTY);
         $file->setCsvControl(',', '"');
 
-        $numeroLinea = 0;
-
         // Leer cabecera (obligatoria y exacta)
+        $numeroLinea = 0;
         if (! $file->eof()) {
             $filaCabecera = $file->fgetcsv();
             $numeroLinea++;
@@ -113,9 +113,12 @@ class ProductCsvImportService
 
         $categoriasBuffer = [];
         $productosBuffer = [];
-        $categoriasMap = []; 
+        $categoriasMap = [];
 
         $categoriasVistas = [];
+
+        $categoriaActual = null;
+        $tmpCategoryNameActual = null;
 
         $proximoHitoInsercion = self::PROGRESO_CADA_LINEAS;
 
@@ -156,7 +159,7 @@ class ProductCsvImportService
             if (count($fila) !== 6) {
                 $lineasKo++;
 
-                $this->printErrorConsola($numeroLinea, 'Número de columnas inválido (se esperaban 6)');
+                $this->printErrorConsola($numeroLinea, 'Número de columnas inválido (se esperaban 6 para categoría)');
 
                 $this->registrarError(
                     $erroresDetectados,
@@ -164,7 +167,7 @@ class ProductCsvImportService
                     $maxErrores,
                     $numeroLinea,
                     'formato',
-                    'Número de columnas inválido (se esperaban 6)',
+                    'Número de columnas inválido (se esperaban 6 para categoría)',
                     'columnas=' . count($fila)
                 );
 
@@ -189,6 +192,9 @@ class ProductCsvImportService
             if ($this->esFilaSoloCategoria($categoria, $nombre, $descripcion, $precio, $stock, $fechaUltimaVenta)) {
                 $lineasOk++;
 
+                $categoriaActual = $nombre;
+                $tmpCategoryNameActual = $nombre;
+
                 $categoryName = $nombre;
                 if ($categoryName !== '' && ! isset($categoriasVistas[$categoryName]) && ! isset($categoriasMap[$categoryName])) {
                     $categoriasVistas[$categoryName] = true;
@@ -207,8 +213,39 @@ class ProductCsvImportService
                 continue;
             }
 
-            // Fila producto
             if ($this->esFilaProducto($categoria, $nombre)) {
+
+                if ($categoria !== '') {
+                    $categoriaActual = $categoria;
+                    $tmpCategoryNameActual = $categoria;
+                }
+
+                $categoriaEfectiva = $categoriaActual;
+
+                if ($categoriaEfectiva === null || trim($categoriaEfectiva) === '') {
+                    $lineasKo++;
+
+                    $this->printErrorConsola($numeroLinea, 'Producto sin categoría definida (no hay categoría de bloque y columna A vacía)');
+
+                    $this->registrarError(
+                        $erroresDetectados,
+                        $erroresGuardados,
+                        $maxErrores,
+                        $numeroLinea,
+                        'producto',
+                        'Producto sin categoría definida (no hay categoría de bloque y columna A vacía)',
+                        "nombre={$nombre}"
+                    );
+
+                    if ($erroresDetectados >= $maxErrores) {
+                        $cortePorMaxErrores = true;
+                        break;
+                    }
+
+                    $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
+                    continue;
+                }
+
                 $motivo = $this->validarFilaProducto($descripcion, $precio, $stock, $fechaUltimaVenta);
 
                 if ($motivo !== null) {
@@ -223,7 +260,7 @@ class ProductCsvImportService
                         $numeroLinea,
                         'producto',
                         $motivo,
-                        "categoria={$categoria} | nombre={$nombre}"
+                        "categoria={$categoriaEfectiva} | nombre={$nombre}"
                     );
 
                     if ($erroresDetectados >= $maxErrores) {
@@ -235,23 +272,21 @@ class ProductCsvImportService
                     continue;
                 }
 
-                if ($categoria !== '' && ! isset($categoriasVistas[$categoria]) && ! isset($categoriasMap[$categoria])) {
-                    $categoriasVistas[$categoria] = true;
+                if (! isset($categoriasVistas[$categoriaEfectiva]) && ! isset($categoriasMap[$categoriaEfectiva])) {
+                    $categoriasVistas[$categoriaEfectiva] = true;
                     $categoriasBuffer[] = [
-                        'name' => $categoria,
+                        'name' => $categoriaEfectiva,
                         'created_at' => now(),
                         'updated_at' => now(),
                     ];
                 }
 
-                // Si la categoría va a hacer flush, flush antes de productos
                 if (count($categoriasBuffer) >= self::CHUNK_SIZE) {
                     $this->flushCategorias($categoriasBuffer, $categoriasMap);
                 }
 
-                // Buffer producto
                 $productosBuffer[] = [
-                    'category_name' => $categoria,
+                    'category_name' => $categoriaEfectiva,
                     'price' => $precio,
                     'stock' => $stock,
                     'last_sold_at' => $fechaUltimaVenta,
@@ -263,7 +298,6 @@ class ProductCsvImportService
 
                 $lineasOk++;
 
-                // Flush productos por chunk (y con traducciones)
                 if (count($productosBuffer) >= self::CHUNK_SIZE) {
 
                     if (! empty($categoriasBuffer)) {
@@ -285,7 +319,6 @@ class ProductCsvImportService
                 continue;
             }
 
-            // Cualquier otra combinación -> KO
             $lineasKo++;
 
             $this->printErrorConsola($numeroLinea, 'Fila inválida: no es categoría ni producto');
@@ -308,7 +341,6 @@ class ProductCsvImportService
             $this->printProgreso($numeroLinea, $lineasLeidas, $lineasOk, $lineasKo);
         }
 
-        // Flush final (si no ha petado antes)
         if (! empty($categoriasBuffer)) {
             $this->flushCategorias($categoriasBuffer, $categoriasMap);
         }
@@ -316,7 +348,6 @@ class ProductCsvImportService
             $this->flushProductosYTraducciones($productosBuffer, $categoriasMap);
         }
 
-        // Mensaje final de inserción 
         fwrite(
             STDOUT,
             "Inserción TMP FINAL | Products={$this->productosInsertadosTmp} Translations={$this->traduccionesInsertadasTmp}\n"
@@ -528,7 +559,7 @@ class ProductCsvImportService
 
     private function esFilaProducto(string $categoria, string $nombre): bool
     {
-        return $categoria !== '' && $nombre !== '';
+        return $nombre !== '';
     }
 
     private function validarFilaProducto(
@@ -601,11 +632,9 @@ class ProductCsvImportService
             return;
         }
 
-        $suffix = '';
-
         fwrite(
             STDOUT,
-            "Línea {$numeroLinea} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo}{$suffix}\n"
+            "Línea {$numeroLinea} | Leídas={$lineasLeidas} OK={$lineasOk} KO={$lineasKo}\n"
         );
     }
 
