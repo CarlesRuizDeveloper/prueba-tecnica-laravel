@@ -44,6 +44,8 @@ class ImportProductsFromCsv implements ShouldQueue
                 'error' => $e->getMessage(),
             ]);
 
+            fwrite(STDERR, "[ERROR] Import KO ({$this->csvPath}): {$e->getMessage()}\n");
+
             throw $e;
         }
     }
