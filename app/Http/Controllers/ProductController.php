@@ -44,4 +44,38 @@ class ProductController extends Controller
             'products' => $productos,
         ]);
     }
+
+    public function getById(Request $request, int $product, ProductQueryService $productQueryService): JsonResponse
+    {
+        $localeRecibido = $request->query('locale');
+
+        $localePermitidos = ['es', 'en', 'fr'];
+
+        if ($localeRecibido !== null) {
+            $localeRecibido = strtolower((string) $localeRecibido);
+
+            if (!in_array($localeRecibido, $localePermitidos, true)) {
+                return response()->json([
+                    'message' => 'Locale no soportado',
+                    'allowed_locales' => $localePermitidos,
+                ], 422);
+            }
+        }
+
+        $localeEfectivo = $localeRecibido ?? (string) config('app.locale', 'en');
+
+        $producto = $productQueryService->getByIdAndLocale($product, $localeEfectivo);
+
+        if ($producto === null) {
+            return response()->json([
+                'message' => 'Producto no encontrado',
+            ], 404);
+        }
+
+        return response()->json([
+            'product_id' => $product,
+            'locale' => $localeEfectivo,
+            'product' => $producto,
+        ]);
+    }
 }
