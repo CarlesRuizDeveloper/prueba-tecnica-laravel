@@ -45,6 +45,7 @@ Para probar el proyecto en local:
 4. Ejecutar migraciones:
 
     ```bash
+    php artisan migrate
     php artisan db:seed --class=LanguagesSeeder
     ```
 
